@@ -54,7 +54,6 @@ function escapeHtml(str) {
         .replace(/>/g, '&gt;');
 }
 
-// Single-pass formatter using single-quoted attributes so quotes never break HTML tags
 function formatVNText(rawText) {
     const safe = escapeHtml(rawText);
     return safe.replace(/(\*[^*\n]+\*|"[^"\n]+")/g, (match) => {
@@ -146,7 +145,6 @@ function renderCurrentPage(instant = false) {
 }
 
 function finishOrAdvance() {
-    if (state.isGenerating) return;
     if (state.isTyping) {
         renderCurrentPage(true);
         return;
@@ -566,7 +564,8 @@ function bindEvents() {
         syncFromLatestMessage(true, true);
     });
 
-    eventSource.on(event_types.GENERATION_STARTED, () => {
+    eventSource.on(event_types.GENERATION_STARTED, (type, params, dryRun) => {
+        if (dryRun || params?.quiet_prompt || type === 'quiet') return;
         state.isGenerating = true;
         state.didStream = false;
         state.lastStreamText = '';
@@ -605,11 +604,8 @@ function bindEvents() {
 
     if (event_types.MESSAGE_RECEIVED) {
         eventSource.on(event_types.MESSAGE_RECEIVED, () => {
-            setTimeout(() => {
-                if (!state.isGenerating) {
-                    syncFromLatestMessage(state.didStream, true);
-                }
-            }, 80);
+            state.isGenerating = false;
+            setTimeout(() => syncFromLatestMessage(state.didStream, true), 80);
         });
     }
 
@@ -619,10 +615,17 @@ function bindEvents() {
     }
 
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
+        state.isGenerating = false;
         syncFromLatestMessage(state.didStream);
     });
-    eventSource.on(event_types.USER_MESSAGE_RENDERED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_SWIPED, () => syncFromLatestMessage(false, true));
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, () => {
+        state.isGenerating = false;
+        syncFromLatestMessage(true);
+    });
+    eventSource.on(event_types.MESSAGE_SWIPED, () => {
+        state.isGenerating = false;
+        syncFromLatestMessage(false, true);
+    });
     eventSource.on(event_types.MESSAGE_UPDATED, () => syncFromLatestMessage(true, true));
     eventSource.on(event_types.MESSAGE_EDITED, () => syncFromLatestMessage(true, true));
     eventSource.on(event_types.MESSAGE_DELETED, () => syncFromLatestMessage(true, true));
