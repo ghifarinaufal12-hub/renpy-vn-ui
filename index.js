@@ -5,14 +5,14 @@ const EXT_KEY = 'renpy_vn_ui';
 const state = {
     enabled: false,
     showSprite: true,
-    typewriterSpeed: 16, // ms per character (0 = instant)
+    typewriterSpeed: 16,
     pages: [],
     pageIndex: 0,
     typingTimer: null,
     isTyping: false,
-    fullPageText: '',
+    isGenerating: false,
+    didStream: false,
     lastSpriteSrc: '',
-    isPortraitFallback: false,
 };
 
 function getCtx() {
@@ -51,7 +51,6 @@ function escapeHtml(str) {
         .replace(/>/g, '&gt;');
 }
 
-// Formats *actions* and "quotes" nicely like a VN script
 function formatVNText(rawText) {
     let safe = escapeHtml(rawText);
     safe = safe.replace(/\*([^*]+)\*/g, '<span class="renpy-action">*$1*</span>');
@@ -62,24 +61,24 @@ function formatVNText(rawText) {
     return safe;
 }
 
-// Splits a long message into Ren'Py-sized paragraph pages
 function splitIntoPages(text) {
     if (!text || !text.trim()) return ['...'];
     const paragraphs = text
-        .split(/\n\s*\n+/)
+        .split(/\n+/)
         .map(p => p.trim())
         .filter(Boolean);
 
+    const maxChars = window.innerWidth <= 768 ? 170 : 280;
     const pages = [];
+
     for (const p of paragraphs) {
-        if (p.length <= 340) {
+        if (p.length <= maxChars) {
             pages.push(p);
         } else {
-            // Soft-split very long paragraphs by sentences
             const sentences = p.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) || [p];
             let chunk = '';
             for (const s of sentences) {
-                if ((chunk + s).length > 320 && chunk) {
+                if ((chunk + s).length > maxChars && chunk) {
                     pages.push(chunk.trim());
                     chunk = s;
                 } else {
@@ -107,9 +106,8 @@ function renderCurrentPage(instant = false) {
     const spriteEl = document.getElementById('renpy-sprite-img');
     if (!contentEl || !pageEl) return;
 
+    contentEl.scrollTop = 0;
     const text = state.pages[state.pageIndex] || '';
-    state.fullPageText = text;
-
     const pageLabel = state.pages.length > 1
         ? `${state.pageIndex + 1} / ${state.pages.length}`
         : '';
@@ -148,7 +146,6 @@ function finishOrAdvance() {
         state.pageIndex += 1;
         renderCurrentPage(false);
     } else {
-        // On the final page: open and focus the reply input
         openReplyBar(true);
     }
 }
@@ -173,7 +170,6 @@ function updateSprite(expressionImageSrc = null) {
         return;
     }
 
-    // 1. Prefer explicit expression update, 2. Existing ST expression DOM, 3. Character avatar
     let src = expressionImageSrc;
     let isFallback = false;
 
@@ -195,7 +191,6 @@ function updateSprite(expressionImageSrc = null) {
     }
 
     state.lastSpriteSrc = src;
-    state.isPortraitFallback = isFallback;
     spriteEl.src = src;
     spriteEl.classList.toggle('is-portrait-fallback', isFallback);
     spriteEl.classList.remove('is-hidden');
@@ -215,7 +210,7 @@ function syncFromLatestMessage(instant = false) {
             namebox.textContent = '';
             namebox.classList.add('is-empty');
         }
-        state.pages = ['Select a character or type a message to begin the story.'];
+        state.pages = ['Select a character or tap Reply to begin the story.'];
         state.pageIndex = 0;
         renderCurrentPage(true);
         updateSprite();
@@ -223,8 +218,22 @@ function syncFromLatestMessage(instant = false) {
     }
 
     const lastMsg = chat[chat.length - 1];
-    const speakerName = lastMsg.name || (lastMsg.is_user ? (ctx.name1 || 'You') : 'Narrator');
+    let rawText = lastMsg.mes || '';
 
+    // Fallback to DOM text if chat object hasn't flushed yet
+    if (!rawText.trim() || rawText.trim() === '...') {
+        const domText = document.querySelector('#chat .last_mes .mes_text')?.innerText;
+        if (domText && domText.trim() && domText.trim() !== '...') {
+            rawText = domText;
+        }
+    }
+
+    // Ignore ST's streaming placeholder "..." while still generating
+    if (state.isGenerating && (!rawText.trim() || rawText.trim() === '...')) {
+        return;
+    }
+
+    const speakerName = lastMsg.name || (lastMsg.is_user ? (ctx.name1 || 'You') : 'Narrator');
     if (namebox) {
         namebox.textContent = speakerName;
         namebox.classList.toggle('is-empty', Boolean(lastMsg.is_system));
@@ -234,7 +243,7 @@ function syncFromLatestMessage(instant = false) {
     if (prevBtn) prevBtn.disabled = !canSwipe;
     if (nextBtn) nextBtn.disabled = !canSwipe;
 
-    state.pages = splitIntoPages(lastMsg.mes || '');
+    state.pages = splitIntoPages(rawText);
     state.pageIndex = 0;
     renderCurrentPage(instant);
     updateSprite();
@@ -339,14 +348,14 @@ function buildVNOverlay() {
     const root = document.createElement('div');
     root.id = 'renpy-vn-root';
     root.innerHTML = `
-        <div id="renpy-unhide-hint">UI Hidden — Click or press [H] to restore</div>
+        <div id="renpy-unhide-hint">UI Hidden — Tap here to restore</div>
 
         <div id="renpy-sprite-stage">
             <img id="renpy-sprite-img" class="is-hidden" alt="Character Sprite" />
         </div>
 
         <div id="renpy-reply-wrap">
-            <textarea id="renpy-reply-input" placeholder="Say or do something... (Enter to send, Shift+Enter for newline)"></textarea>
+            <textarea id="renpy-reply-input" placeholder="Say or do something..."></textarea>
             <button id="renpy-reply-send" type="button">Send</button>
         </div>
 
@@ -356,12 +365,12 @@ function buildVNOverlay() {
                 <div id="renpy-text-content"></div>
                 <div id="renpy-page-indicator"><span class="renpy-caret">▼</span></div>
                 <div id="renpy-quick-menu">
-                    <button class="renpy-qbtn" id="renpy-btn-prev" type="button" title="Previous Swipe">◀ Prev</button>
-                    <button class="renpy-qbtn" id="renpy-btn-next" type="button" title="Next / Generate Swipe">Next ▶</button>
+                    <button class="renpy-qbtn" id="renpy-btn-prev" type="button">◀ Prev</button>
+                    <button class="renpy-qbtn" id="renpy-btn-next" type="button">Next ▶</button>
                     <button class="renpy-qbtn" id="renpy-btn-reply" type="button">Reply</button>
                     <button class="renpy-qbtn" id="renpy-btn-history" type="button">History</button>
                     <button class="renpy-qbtn" id="renpy-btn-sprite" type="button">Sprite: On</button>
-                    <button class="renpy-qbtn" id="renpy-btn-hide" type="button">Hide (H)</button>
+                    <button class="renpy-qbtn" id="renpy-btn-hide" type="button">Hide</button>
                     <button class="renpy-qbtn" id="renpy-btn-stmenu" type="button">ST Menu</button>
                     <button class="renpy-qbtn" id="renpy-btn-exit" type="button">Exit VN</button>
                 </div>
@@ -381,7 +390,6 @@ function buildVNOverlay() {
 
     document.body.appendChild(root);
 
-    // Click dialogue box to skip typewriter or advance page (ignore clicks on quick menu)
     document.getElementById('renpy-textbox').addEventListener('click', (e) => {
         if (e.target.closest('#renpy-quick-menu')) return;
         finishOrAdvance();
@@ -425,7 +433,6 @@ function buildVNOverlay() {
         }
     });
 
-    // Ren'Py keyboard shortcuts
     document.addEventListener('keydown', (e) => {
         if (!state.enabled) return;
         const activeTag = document.activeElement?.tagName;
@@ -436,7 +443,6 @@ function buildVNOverlay() {
             document.body.classList.remove('renpy-vn-hidden');
             return;
         }
-
         if (inInput) return;
 
         if (e.key.toLowerCase() === 'h') {
@@ -452,7 +458,6 @@ function buildVNOverlay() {
 }
 
 function buildExtensionSettingsUI() {
-    // 1. Add settings drawer entry inside ST's Extensions panel
     const container = document.getElementById('extensions_settings');
     if (container && !document.getElementById('renpy_vn_settings')) {
         const block = document.createElement('div');
@@ -487,7 +492,6 @@ function buildExtensionSettingsUI() {
         });
     }
 
-    // 2. Add a quick toggle button inside ST's Magic Wand (#extensionsMenu)
     const wandMenu = document.getElementById('extensionsMenu');
     if (wandMenu && !document.getElementById('renpy_wand_toggle')) {
         const item = document.createElement('div');
@@ -502,16 +506,16 @@ function buildExtensionSettingsUI() {
 function bindEvents() {
     const { eventSource, event_types } = getCtx();
 
-    eventSource.on(event_types.CHAT_CHANGED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => syncFromLatestMessage(false));
-    eventSource.on(event_types.USER_MESSAGE_RENDERED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_SWIPED, () => syncFromLatestMessage(false));
-    eventSource.on(event_types.MESSAGE_UPDATED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_EDITED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_DELETED, () => syncFromLatestMessage(true));
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        state.isGenerating = false;
+        syncFromLatestMessage(true);
+    });
 
     eventSource.on(event_types.GENERATION_STARTED, () => {
+        state.isGenerating = true;
+        state.didStream = false;
         if (!state.enabled) return;
+
         const namebox = document.getElementById('renpy-namebox');
         const contentEl = document.getElementById('renpy-text-content');
         const ctx = getCtx();
@@ -525,6 +529,50 @@ function bindEvents() {
             contentEl.innerHTML = '<span class="renpy-action">...</span>';
         }
     });
+
+    if (event_types.STREAM_TOKEN_RECEIVED) {
+        eventSource.on(event_types.STREAM_TOKEN_RECEIVED, (text) => {
+            if (!state.enabled) return;
+            if (typeof text === 'string' && text.trim() && text.trim() !== '...') {
+                state.didStream = true;
+                stopTypewriter();
+                const contentEl = document.getElementById('renpy-text-content');
+                if (contentEl) {
+                    contentEl.innerHTML = formatVNText(text);
+                    contentEl.scrollTop = contentEl.scrollHeight;
+                }
+            }
+        });
+    }
+
+    if (event_types.MESSAGE_RECEIVED) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, () => {
+            setTimeout(() => {
+                if (!state.isGenerating) {
+                    syncFromLatestMessage(state.didStream);
+                }
+            }, 60);
+        });
+    }
+
+    const onGenFinished = () => {
+        state.isGenerating = false;
+        setTimeout(() => syncFromLatestMessage(state.didStream), 60);
+    };
+
+    eventSource.on(event_types.GENERATION_ENDED, onGenFinished);
+    if (event_types.GENERATION_STOPPED) {
+        eventSource.on(event_types.GENERATION_STOPPED, onGenFinished);
+    }
+
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
+        syncFromLatestMessage(state.didStream);
+    });
+    eventSource.on(event_types.USER_MESSAGE_RENDERED, () => syncFromLatestMessage(true));
+    eventSource.on(event_types.MESSAGE_SWIPED, () => syncFromLatestMessage(false));
+    eventSource.on(event_types.MESSAGE_UPDATED, () => syncFromLatestMessage(true));
+    eventSource.on(event_types.MESSAGE_EDITED, () => syncFromLatestMessage(true));
+    eventSource.on(event_types.MESSAGE_DELETED, () => syncFromLatestMessage(true));
 
     if (event_types.EXPRESSION_UPDATED) {
         eventSource.on(event_types.EXPRESSION_UPDATED, (data) => {
