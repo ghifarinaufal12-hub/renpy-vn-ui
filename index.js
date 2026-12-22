@@ -13,6 +13,9 @@ const state = {
     isGenerating: false,
     didStream: false,
     lastSpriteSrc: '',
+    lastRenderedKey: '',
+    lastStreamText: '',
+    chatObserver: null,
 };
 
 function getCtx() {
@@ -51,14 +54,15 @@ function escapeHtml(str) {
         .replace(/>/g, '&gt;');
 }
 
+// Single-pass formatter using single-quoted attributes so quotes never break HTML tags
 function formatVNText(rawText) {
-    let safe = escapeHtml(rawText);
-    safe = safe.replace(/\*([^*]+)\*/g, '<span class="renpy-action">*$1*</span>');
-    safe = safe.replace(/&quot;([^&]+)&quot;|"([^"]+)"/g, (_, a, b) => {
-        const inner = a ?? b;
-        return `<span class="renpy-quote">"${inner}"</span>`;
+    const safe = escapeHtml(rawText);
+    return safe.replace(/(\*[^*\n]+\*|"[^"\n]+")/g, (match) => {
+        if (match.charAt(0) === '*') {
+            return `<span class='renpy-action'>${match}</span>`;
+        }
+        return `<span class='renpy-quote'>${match}</span>`;
     });
-    return safe;
 }
 
 function splitIntoPages(text) {
@@ -67,6 +71,10 @@ function splitIntoPages(text) {
         .split(/\n+/)
         .map(p => p.trim())
         .filter(Boolean);
+
+    if (paragraphs.length > 1 && paragraphs[0] === '...') {
+        paragraphs.shift();
+    }
 
     const maxChars = window.innerWidth <= 768 ? 170 : 280;
     const pages = [];
@@ -114,7 +122,7 @@ function renderCurrentPage(instant = false) {
 
     if (instant || state.typewriterSpeed <= 0) {
         contentEl.innerHTML = formatVNText(text);
-        pageEl.innerHTML = `${pageLabel} <span class="renpy-caret">▼</span>`;
+        pageEl.innerHTML = `${pageLabel} <span class='renpy-caret'>▼</span>`;
         spriteEl?.classList.remove('is-speaking');
         return;
     }
@@ -131,13 +139,14 @@ function renderCurrentPage(instant = false) {
         if (idx >= text.length) {
             stopTypewriter();
             contentEl.innerHTML = formatVNText(text);
-            pageEl.innerHTML = `${pageLabel} <span class="renpy-caret">▼</span>`;
+            pageEl.innerHTML = `${pageLabel} <span class='renpy-caret'>▼</span>`;
             spriteEl?.classList.remove('is-speaking');
         }
     }, state.typewriterSpeed);
 }
 
 function finishOrAdvance() {
+    if (state.isGenerating) return;
     if (state.isTyping) {
         renderCurrentPage(true);
         return;
@@ -196,7 +205,28 @@ function updateSprite(expressionImageSrc = null) {
     spriteEl.classList.remove('is-hidden');
 }
 
-function syncFromLatestMessage(instant = false) {
+function showLiveStreamingText(liveText) {
+    if (!state.enabled || !liveText) return;
+    const cleaned = liveText.trim();
+    if (!cleaned || cleaned === '...') return;
+    if (cleaned === state.lastStreamText) return;
+
+    state.didStream = true;
+    state.lastStreamText = cleaned;
+    stopTypewriter();
+
+    const contentEl = document.getElementById('renpy-text-content');
+    const pageEl = document.getElementById('renpy-page-indicator');
+    if (contentEl) {
+        contentEl.innerHTML = formatVNText(cleaned);
+        contentEl.scrollTop = contentEl.scrollHeight;
+    }
+    if (pageEl) {
+        pageEl.textContent = '';
+    }
+}
+
+function syncFromLatestMessage(instant = false, force = false) {
     if (!state.enabled) return;
 
     const ctx = getCtx();
@@ -206,6 +236,7 @@ function syncFromLatestMessage(instant = false) {
     const nextBtn = document.getElementById('renpy-btn-next');
 
     if (!chat.length) {
+        state.lastRenderedKey = 'empty';
         if (namebox) {
             namebox.textContent = '';
             namebox.classList.add('is-empty');
@@ -220,7 +251,6 @@ function syncFromLatestMessage(instant = false) {
     const lastMsg = chat[chat.length - 1];
     let rawText = lastMsg.mes || '';
 
-    // Fallback to DOM text if chat object hasn't flushed yet
     if (!rawText.trim() || rawText.trim() === '...') {
         const domText = document.querySelector('#chat .last_mes .mes_text')?.innerText;
         if (domText && domText.trim() && domText.trim() !== '...') {
@@ -228,12 +258,17 @@ function syncFromLatestMessage(instant = false) {
         }
     }
 
-    // Ignore ST's streaming placeholder "..." while still generating
     if (state.isGenerating && (!rawText.trim() || rawText.trim() === '...')) {
         return;
     }
 
     const speakerName = lastMsg.name || (lastMsg.is_user ? (ctx.name1 || 'You') : 'Narrator');
+    const renderKey = `${chat.length}:${speakerName}:${rawText}`;
+    if (!force && renderKey === state.lastRenderedKey) {
+        return;
+    }
+    state.lastRenderedKey = renderKey;
+
     if (namebox) {
         namebox.textContent = speakerName;
         namebox.classList.toggle('is-empty', Boolean(lastMsg.is_system));
@@ -336,7 +371,7 @@ function setVNEnabled(enabled) {
 
     saveSettings();
     if (enabled) {
-        syncFromLatestMessage(true);
+        syncFromLatestMessage(true, true);
     } else {
         stopTypewriter();
     }
@@ -503,21 +538,43 @@ function buildExtensionSettingsUI() {
     }
 }
 
+function startChatObserver() {
+    const chatEl = document.getElementById('chat');
+    if (!chatEl || state.chatObserver) return;
+
+    state.chatObserver = new MutationObserver(() => {
+        if (!state.enabled || !state.isGenerating) return;
+        const mesTextEl = document.querySelector('#chat .last_mes:not([is_user="true"]) .mes_text');
+        if (mesTextEl) {
+            showLiveStreamingText(mesTextEl.innerText);
+        }
+    });
+
+    state.chatObserver.observe(chatEl, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+    });
+}
+
 function bindEvents() {
     const { eventSource, event_types } = getCtx();
 
     eventSource.on(event_types.CHAT_CHANGED, () => {
         state.isGenerating = false;
-        syncFromLatestMessage(true);
+        state.lastStreamText = '';
+        syncFromLatestMessage(true, true);
     });
 
     eventSource.on(event_types.GENERATION_STARTED, () => {
         state.isGenerating = true;
         state.didStream = false;
+        state.lastStreamText = '';
         if (!state.enabled) return;
 
         const namebox = document.getElementById('renpy-namebox');
         const contentEl = document.getElementById('renpy-text-content');
+        const pageEl = document.getElementById('renpy-page-indicator');
         const ctx = getCtx();
         const charName = ctx.characters?.[ctx.characterId]?.name || 'Thinking...';
         if (namebox) {
@@ -526,53 +583,49 @@ function bindEvents() {
         }
         stopTypewriter();
         if (contentEl) {
-            contentEl.innerHTML = '<span class="renpy-action">...</span>';
+            contentEl.innerHTML = "<span class='renpy-action'>...</span>";
+        }
+        if (pageEl) {
+            pageEl.textContent = '';
         }
     });
 
     if (event_types.STREAM_TOKEN_RECEIVED) {
         eventSource.on(event_types.STREAM_TOKEN_RECEIVED, (text) => {
-            if (!state.enabled) return;
-            if (typeof text === 'string' && text.trim() && text.trim() !== '...') {
-                state.didStream = true;
-                stopTypewriter();
-                const contentEl = document.getElementById('renpy-text-content');
-                if (contentEl) {
-                    contentEl.innerHTML = formatVNText(text);
-                    contentEl.scrollTop = contentEl.scrollHeight;
-                }
-            }
+            if (!state.enabled || typeof text !== 'string') return;
+            showLiveStreamingText(text);
         });
     }
+
+    const finalizeGeneration = () => {
+        state.isGenerating = false;
+        setTimeout(() => syncFromLatestMessage(state.didStream, true), 80);
+        setTimeout(() => syncFromLatestMessage(true), 300);
+    };
 
     if (event_types.MESSAGE_RECEIVED) {
         eventSource.on(event_types.MESSAGE_RECEIVED, () => {
             setTimeout(() => {
                 if (!state.isGenerating) {
-                    syncFromLatestMessage(state.didStream);
+                    syncFromLatestMessage(state.didStream, true);
                 }
-            }, 60);
+            }, 80);
         });
     }
 
-    const onGenFinished = () => {
-        state.isGenerating = false;
-        setTimeout(() => syncFromLatestMessage(state.didStream), 60);
-    };
-
-    eventSource.on(event_types.GENERATION_ENDED, onGenFinished);
+    eventSource.on(event_types.GENERATION_ENDED, finalizeGeneration);
     if (event_types.GENERATION_STOPPED) {
-        eventSource.on(event_types.GENERATION_STOPPED, onGenFinished);
+        eventSource.on(event_types.GENERATION_STOPPED, finalizeGeneration);
     }
 
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
         syncFromLatestMessage(state.didStream);
     });
     eventSource.on(event_types.USER_MESSAGE_RENDERED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_SWIPED, () => syncFromLatestMessage(false));
-    eventSource.on(event_types.MESSAGE_UPDATED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_EDITED, () => syncFromLatestMessage(true));
-    eventSource.on(event_types.MESSAGE_DELETED, () => syncFromLatestMessage(true));
+    eventSource.on(event_types.MESSAGE_SWIPED, () => syncFromLatestMessage(false, true));
+    eventSource.on(event_types.MESSAGE_UPDATED, () => syncFromLatestMessage(true, true));
+    eventSource.on(event_types.MESSAGE_EDITED, () => syncFromLatestMessage(true, true));
+    eventSource.on(event_types.MESSAGE_DELETED, () => syncFromLatestMessage(true, true));
 
     if (event_types.EXPRESSION_UPDATED) {
         eventSource.on(event_types.EXPRESSION_UPDATED, (data) => {
@@ -587,6 +640,7 @@ jQuery(() => {
     loadSettings();
     buildVNOverlay();
     buildExtensionSettingsUI();
+    startChatObserver();
     bindEvents();
 
     const spriteBtn = document.getElementById('renpy-btn-sprite');
