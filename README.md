@@ -18,7 +18,7 @@ A custom **Classic Ren'Py–style Visual Novel** UI extension for **SillyTavern*
 
 ## Installation
 1. In SillyTavern, open **Extensions** (stacked cubes icon) → **Install extension**.
-2. Paste your repository URL: `https://github.com/YOUR-USERNAME/YOUR-REPO-NAME`
+2. Paste your repository URL: `https://github.com/ghifarinaufal12-hub/renpy-vn-ui/`
 3. Install and reload SillyTavern.
 
 ## How to Use
